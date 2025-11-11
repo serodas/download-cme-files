@@ -18,6 +18,7 @@ REMOTE_BASE = os.getenv("REMOTE_BASE")
 LOCAL_BASE = os.getenv("LOCAL_BASE", "downloads")
 PROGRESS_FILE = "progress.txt"
 LOG_FILE = "descargas.log"
+RESULT_FILE = "resultado_descargas.csv"
 
 if not SSH_USER or not SSH_HOST or not REMOTE_BASE or not SSH_PASS:
     raise RuntimeError(
@@ -41,19 +42,23 @@ logger = logging.getLogger(__name__)
 # ======================
 # Funciones SFTP
 # ======================
+def existe_directorio(sftp, path):
+    """Verifica si un directorio remoto existe."""
+    try:
+        sftp.listdir(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def descargar_directorio_recursivo(sftp, remote_dir, local_dir):
-    """
-    Descarga un directorio completo (con subdirectorios y archivos)
-    desde el servidor remoto al local, conservando la estructura.
-    """
+    """Descarga un directorio completo de forma recursiva."""
     os.makedirs(local_dir, exist_ok=True)
     for item in sftp.listdir_attr(remote_dir):
         remote_path = f"{remote_dir}/{item.filename}"
         local_path = os.path.join(local_dir, item.filename)
 
-        if str(item.longname).startswith("d") or (
-            item.st_mode & 0o40000
-        ):  # Es directorio
+        if str(item.longname).startswith("d") or (item.st_mode & 0o40000):
             descargar_directorio_recursivo(sftp, remote_path, local_path)
         else:
             try:
@@ -65,33 +70,31 @@ def descargar_directorio_recursivo(sftp, remote_dir, local_dir):
 
 def descargar_archivo(sftp, factura):
     """
-    Descarga toda la carpeta de la factura desde REMOTE_BASE
-    al directorio LOCAL_BASE conservando estructura.
-    En el servidor la carpeta tiene 6 dígitos después del guion (rellenados con ceros),
-    pero localmente se guarda con el nombre original.
+    Descarga toda la carpeta de la factura desde REMOTE_BASE.
+    Retorna una observación sobre el resultado.
     """
-    factura_original = factura  # conservar el nombre original
-
-    # Generar versión formateada para el servidor
+    factura_original = factura
     if "-" in factura:
         parte_izq, parte_der = factura.split("-", 1)
-        parte_der = parte_der.zfill(6)  # completa con ceros hasta 6 dígitos
+        parte_der = parte_der.zfill(6)
         factura_formateada = f"{parte_izq}-{parte_der}"
     else:
         factura_formateada = factura
 
     remote_path = f"{REMOTE_BASE}/{factura_formateada}"
-    local_destino = Path(LOCAL_BASE) / factura_original  # conserva el nombre original
+    local_destino = Path(LOCAL_BASE) / factura_original
+
+    if not existe_directorio(sftp, remote_path):
+        logger.warning(f"⚠️ Carpeta no encontrada: {remote_path}")
+        return "No encontrada en el servidor"
 
     try:
         descargar_directorio_recursivo(sftp, remote_path, str(local_destino))
-        logger.info(
-            f"✅ Carpeta '{factura_formateada}' descargada como '{factura_original}'"
-        )
+        logger.info(f"✅ Carpeta '{factura_formateada}' descargada correctamente")
+        return "Descargada correctamente"
     except Exception as e:
-        logger.error(
-            f"❌ Error al descargar carpeta remota {factura_formateada} (local {factura_original}): {e}"
-        )
+        logger.error(f"❌ Error al descargar {remote_path}: {e}")
+        return f"Error durante descarga: {e}"
 
 
 # ======================
@@ -126,6 +129,8 @@ def procesar_csv(csv_file, batch_size=10, sleep_time=2):
     ssh.connect(SSH_HOST, username=SSH_USER, password=SSH_PASS)
     sftp = ssh.open_sftp()
 
+    resultados = []
+
     try:
         with open(csv_file, newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -136,15 +141,18 @@ def procesar_csv(csv_file, batch_size=10, sleep_time=2):
                 factura = row.get("FACTURA", "").strip()
                 if not factura:
                     continue
-                batch.append((factura,))
+                batch.append(factura)
 
                 if len(batch) >= batch_size:
                     if batch_num >= batch_inicio:
                         logger.info(
                             f"\n📦 Procesando lote {batch_num+1}/{total_batches} ({len(batch)} carpetas)"
                         )
-                        for args in batch:
-                            descargar_archivo(sftp, *args)
+                        for factura in batch:
+                            observacion = descargar_archivo(sftp, factura)
+                            resultados.append(
+                                {"FACTURA": factura, "OBSERVACION": observacion}
+                            )
                         guardar_progreso(batch_num)
                         logger.info(
                             f"⏸ Pausa {sleep_time}s para no saturar el servidor...\n"
@@ -154,19 +162,27 @@ def procesar_csv(csv_file, batch_size=10, sleep_time=2):
                     batch = []
                     batch_num += 1
 
-            # Procesar el último lote si queda incompleto
+            # Último lote
             if batch and batch_num >= batch_inicio:
                 logger.info(
                     f"\n📦 Procesando lote {batch_num+1}/{total_batches} ({len(batch)} carpetas)"
                 )
-                for args in batch:
-                    descargar_archivo(sftp, *args)
+                for factura in batch:
+                    observacion = descargar_archivo(sftp, factura)
+                    resultados.append({"FACTURA": factura, "OBSERVACION": observacion})
                 guardar_progreso(batch_num)
 
     finally:
         sftp.close()
         ssh.close()
         logger.info("✅ Conexión cerrada")
+
+    # Guardar resultados al final
+    with open(RESULT_FILE, "w", newline="", encoding="utf-8") as out:
+        writer = csv.DictWriter(out, fieldnames=["FACTURA", "OBSERVACION"])
+        writer.writeheader()
+        writer.writerows(resultados)
+    logger.info(f"📄 Resultados exportados a '{RESULT_FILE}'")
 
 
 # ======================
