@@ -1,0 +1,5 @@
+.env
+*.log
+descargas.log
+progress.txt
+data.csv

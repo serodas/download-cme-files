@@ -1,0 +1,9 @@
+services:
+  csvreader-fa:
+    build: .
+    container_name: csvreader-fa
+    volumes:
+      - .:/app
+      - ./downloads:/app/downloads
+    env_file:
+      - .env
